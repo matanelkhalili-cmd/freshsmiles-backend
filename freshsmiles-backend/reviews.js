@@ -233,7 +233,12 @@ module.exports = function ({ app, pool, requireStaffAuth, sendEmail, OFFICE_EMAI
           if (!smsReady) console.warn('Review texts are off: set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN and TWILIO_FROM to enable.');
           if (!GOOGLE_REVIEW_URL) console.warn('GOOGLE_REVIEW_URL is not set: 4-5 star patients will see a thank-you instead of the Google page.');
           runScheduler();
-          setInterval(runScheduler, 5 * 60 * 1000);
+          // Every check wakes the database, and its plan has limited hours, so
+          // only look twice an hour while texts can be due (2 PM to 10 PM).
+          setInterval(() => {
+            const hour = Math.floor((nyNowAbs() % 1440) / 60);
+            if (hour >= 14 && hour < 22) runScheduler();
+          }, 30 * 60 * 1000);
         })
         .catch(err => console.error('Review table setup failed:', err.message));
     }
