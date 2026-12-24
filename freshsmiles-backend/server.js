@@ -255,6 +255,7 @@ const STAFF_USERNAME = process.env.STAFF_USERNAME || 'staff';
 const STAFF_PASSWORD = process.env.STAFF_PASSWORD;
 
 const crypto = require('crypto');
+const { splitName, parseDob } = require('./rose-dentrix');
 // Staff sign-in cookie (lets staff log in with a normal form instead of the
 // browser's Basic-auth popup). Stateless: an HMAC of the staff password, so
 // changing STAFF_PASSWORD signs everyone out.
@@ -1048,7 +1049,6 @@ function getDayOfWeek(dateStr) {
 // has no slots left, since those aren't the same thing.
 function officeClosedReason(dateStr) {
   if (getDayOfWeek(dateStr) === 6) return "We're closed on Saturdays.";
-  if (getDayOfWeek(dateStr) === 2) return "We don't schedule appointments on Tuesdays.";
   if (CLOSED_DATES.includes(dateStr)) return `We're closed on ${formatDateLabel(dateStr)}.`;
   if (FULLY_BOOKED_DATES.includes(dateStr)) return `There are no appointments available on ${formatDateLabel(dateStr)}.`;
   return null;
@@ -1123,6 +1123,9 @@ async function handleBookAppointment(args) {
   if (!date || !time || !name || !phone) {
     return 'I need a date, time, patient name, and phone number to book this appointment.';
   }
+  // Dentrix can't take a booking without these two.
+  if (!splitName(name)) return "Not booked yet: I still need the patient's last name. Please ask for it, then book again.";
+  if (!parseDob(dateOfBirth)) return "Not booked yet: I still need the patient's full date of birth (month, day and year). Please ask for it, then book again.";
 
   // Hard safety net — reject a closed date/day here too, not just in
   // check_availability, in case that step got skipped or a caller gave a
