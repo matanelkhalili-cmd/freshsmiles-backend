@@ -17,6 +17,18 @@ const path = require('path');
 const ENDPOINT = 'https://schedule.jarvisanalytics.com/graphql';
 const OTHER_REASON = 'Other';
 
+// Online-booking slots in Dentrix (Settings > Schedule Template), one per chair
+// and weekday, listed in the order to fill them: OP-1 first, then OP-2, ...
+// Index 0 = Sunday ... 5 = Friday.
+const CHAIRS = [
+  ['64000000081880', '64000000081874', '64000000081869', '64000000081863', '64000000081857', '64000000048943', '64000000081851', '64000000081845', '64000000081839'], // Sunday
+  ['64000000081881', '64000000081875', '64000000077145', '64000000081864', '64000000081858', '64000000048942', '64000000081852', '64000000081846', '64000000081840'], // Monday
+  ['64000000081882', '64000000081876', '64000000081870', '64000000081865', '64000000081859', '64000000048944', '64000000081853', '64000000081847', '64000000081841'], // Tuesday
+  ['64000000081883', '64000000081877', '64000000081871', '64000000081866', '64000000081860', '64000000048945', '64000000081854', '64000000081848', '64000000081842'], // Wednesday
+  ['64000000081884', '64000000081878', '64000000081872', '64000000081867', '64000000081861', '64000000048946', '64000000081855', '64000000081849', '64000000081843'], // Thursday
+  ['64000000081885', '64000000081879', '64000000081873', '64000000081868', '64000000081862', '64000000048947', '64000000081856', '64000000081850', '64000000081844'] // Friday
+];
+
 const Q_SERVICES = `query ($input: GetScheduleDetailsInput) { getScheduleDetails(input: $input) { services { id name duration } } }`;
 const Q_PROVIDERS = `query GetProviders($input: GetProvidersInput) { getProviders(input: $input) { provider_id first_name last_name } }`;
 const Q_TIMES = `query GetAvailabilityChunk($input: GetAvailabilityInput!) { getAvailabilityChunk(input: $input) { date data { date times { start end operatory_id hash } } } }`;
@@ -92,14 +104,14 @@ function parseAddress(text) {
 
 // Caller's own words -> one of the office's appointment reasons.
 const REASON_RULES = [
-  [/emergen|pain|hurt|ache|swell|swollen|broke|chipped|dolor|bleed/, /emergency/i],
+  [/emergen|urgen|pain|hurt|ache|swell|swollen|broke|chipped|bleed|dolor|duele|hincha|quebr|sangr/, /emergency/i],
   [/implant|bone graft/, /implant/i],
-  [/extract|wisdom|oral surg|pull/, /oral surgery/i],
-  [/brace|invisalign|ortho|align/, /orthodont/i],
-  [/gum|periodon|deep clean/, /periodont/i],
-  [/root canal|filling|crown|cavity|cavities|\bcap\b/, /filling/i],
-  [/child|kid|pediatric|\bson\b|daughter|niñ/, /children/i],
-  [/clean|check|exam|routine|consult|x-?ray|limpieza/, /routine/i]
+  [/extrac|wisdom|oral surg|pull|sacar|cordal|juicio/, /oral surgery/i],
+  [/brace|bracket|invisalign|ortho|align|ortodon|frenos|frenillo/, /orthodont/i],
+  [/gum|periodon|deep clean|enc[ií]a|limpieza profunda/, /periodont/i],
+  [/root canal|filling|crown|cavity|cavities|\bcap\b|caries|empaste|relleno|corona|endodon|conducto/, /filling/i],
+  [/child|kid|pediatric|\bson\b|daughter|niñ|\bhij[oa]\b/, /children/i],
+  [/clean|check|exam|routine|consult|x-?ray|limpieza|chequeo|revisi|rutina/, /routine/i]
 ];
 function pickService(reason, services) {
   const r = String(reason || '').toLowerCase();
@@ -146,7 +158,7 @@ module.exports = function createRoseDentrix(deps) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: `Bearer ${cfg.token}` },
       body: JSON.stringify({ query, variables }),
-      signal: AbortSignal.timeout(25000)
+      signal: AbortSignal.timeout(45000)
     });
     const text = await res.text();
     let json;
@@ -174,29 +186,41 @@ module.exports = function createRoseDentrix(deps) {
     if (!dob) throw new NotSent('No valid date of birth was given, and Dentrix needs one.');
     if (!phone) throw new NotSent('The phone number is not a valid 10-digit number.');
 
-    let cfg, service, slot, providerId;
+    let cfg, service, base, providers, lookIn;
     try {
       cfg = loadConfig();
-      const base = { company_id: cfg.companyId, location_id: cfg.locationId };
+      base = { company_id: cfg.companyId, location_id: cfg.locationId };
       const details = await gql(cfg, Q_SERVICES, { input: base });
       const services = (details.getScheduleDetails && details.getScheduleDetails.services) || [];
       service = pickService(b.reason, services);
       if (!service) throw new NotSent('No matching appointment reason was found.');
       const provs = await gql(cfg, Q_PROVIDERS, { input: { ...base, service_id: service.id } });
-      for (const p of provs.getProviders || []) {
-        const found = await gql(cfg, Q_TIMES, {
-          input: { ...base, service_id: service.id, provider_id: p.provider_id, useDatePicker: false, byWeekly: true, isMobile: true, date: b.date, patient_type: 'existing' }
-        });
-        const chunk = found.getAvailabilityChunk;
-        const day = ((chunk && chunk.data) || []).find(x => x.date === b.date);
-        slot = day && (day.times || []).find(t => t.start === start);
-        if (slot) { providerId = p.provider_id; break; }
-      }
+      providers = (provs.getProviders || []).map(p => p.provider_id);
     } catch (err) {
       if (err instanceof NotSent) throw err;
       throw new NotSent(`The booking service could not be reached (${err.message}).`);
     }
-    if (!slot) throw new NotSent(`${b.time} is not an open online slot in Dentrix that day (already taken, or outside the online hours).`);
+
+    // Finds the time in one chair (or in any chair when no slot id is given).
+    lookIn = async templateId => {
+      try {
+        for (const provider_id of providers) {
+          const found = await gql(cfg, Q_TIMES, {
+            input: {
+              ...base, service_id: service.id, provider_id, useDatePicker: false, byWeekly: true, isMobile: true, date: b.date, patient_type: 'existing',
+              ...(templateId ? { schedule_template_ids: [templateId] } : {})
+            }
+          });
+          const chunk = found.getAvailabilityChunk;
+          const day = ((chunk && chunk.data) || []).find(x => x.date === b.date);
+          const slot = day && (day.times || []).find(t => t.start === start);
+          if (slot) return { slot, provider_id };
+        }
+        return null;
+      } catch (err) {
+        throw new NotSent(`The booking service could not be reached (${err.message}).`);
+      }
+    };
 
     const notes = [
       'Booked by phone with Rose.',
@@ -206,9 +230,8 @@ module.exports = function createRoseDentrix(deps) {
 
     const input = {
       company_id: cfg.companyId, location_id: cfg.locationId,
-      operatory_id: slot.operatory_id, provider_id: providerId, hash: slot.hash,
       service_id: service.id, appointment_length: service.duration || 30,
-      appointment_datetime: `${b.date} ${slot.start}`,
+      appointment_datetime: `${b.date} ${start}`,
       // "existing" lets the office's own match rule (last + first name + date
       // of birth) decide; if nothing matches, a new chart is made.
       patient_type: 'existing',
@@ -221,6 +244,24 @@ module.exports = function createRoseDentrix(deps) {
       for_someone_else: 'no', insurance: []
     };
 
+    // OP-1 first, then the next chair, until one is open. The last look, with
+    // no chair named, covers slots added in Dentrix after this list was made.
+    const weekday = new Date(b.date + 'T00:00:00Z').getUTCDay();
+    let lost = false;
+    for (const [i, templateId] of [...(CHAIRS[weekday] || []), null].entries()) {
+      const open = await lookIn(templateId);
+      if (!open) continue;
+      const res = await book({ ...input, operatory_id: open.slot.operatory_id, provider_id: open.provider_id, hash: open.slot.hash });
+      if (res === 'taken') { lost = true; continue; }
+      return `Booked in Dentrix as "${service.name}"${templateId ? ` in OP-${i + 1}` : ''}.`;
+    }
+    throw new NotSent(lost
+      ? 'Someone else took that slot first, and no other chair was open.'
+      : `${b.time} is not an open online slot in Dentrix that day (every chair is taken, or it is outside the online hours).`);
+
+    // Sends the booking once. 'taken' means nothing was booked, so the next
+    // chair can safely be tried; every other problem stops here.
+    async function book(input) {
     let token;
     try {
       const done = await gql(cfg, M_BOOK, { input });
@@ -236,13 +277,14 @@ module.exports = function createRoseDentrix(deps) {
       let st;
       try { st = (await gql(cfg, Q_STATUS, { token })).getAppointmentStatus; } catch (e) { continue; }
       const status = st && st.status;
-      if (status === 'success') return `Booked in Dentrix as "${service.name}".`;
-      if (status === 'taken') throw new NotSent('Someone else took that slot first.');
+      if (status === 'success') return 'success';
+      if (status === 'taken') return 'taken';
       if (status === 'failed' || status === 'expired' || status === 'error') {
         throw new NotSent(`Dentrix did not accept it${st.error ? ': ' + st.error : ''}.`);
       }
     }
     throw new Unsure('Dentrix had not confirmed it after two minutes.');
+    }
   }
 
   const BANNERS = {
