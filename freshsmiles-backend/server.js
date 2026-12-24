@@ -59,7 +59,7 @@ async function sendEmail(to, subject, html) {
 // Notifies the office whenever a new appointment is booked, whether that
 // happened on the website or through Rose on the phone. `source` is just
 // a label so staff can tell at a glance how the booking came in.
-async function sendOfficeBookingNotification(booking, source) {
+async function sendOfficeBookingNotification(booking, source, opts = {}) {
   if (OFFICE_EMAILS.length === 0) return;
   const dateLabel = formatDateLabel(booking.date);
   const insuranceProvider = booking.insuranceProvider || booking.insurance_provider || '';
@@ -69,8 +69,8 @@ async function sendOfficeBookingNotification(booking, source) {
 
   await sendEmail(
     OFFICE_EMAILS,
-    `New appointment booked — ${booking.name}, ${dateLabel}`,
-    `<p>A new appointment was just booked${source ? ' (' + source + ')' : ''}:</p>
+    `${opts.subjectTag ? '[' + opts.subjectTag + '] ' : ''}New appointment booked — ${booking.name}, ${dateLabel}`,
+    `${opts.bannerHtml || ''}<p>A new appointment was just booked${source ? ' (' + source + ')' : ''}:</p>
      <p>
        <strong>Patient:</strong> ${booking.name}<br>
        <strong>Phone:</strong> ${booking.phone || 'not given'}<br>
@@ -1025,12 +1025,12 @@ const VOICE_TIME_SLOTS = ['10:00 AM', '11:00 AM', '12:00 PM', '1:00 PM', '2:00 P
 // Specific one-off dates the office is fully closed on top of the regular
 // weekly schedule (holidays, staff events, etc.) — add/remove dates here as
 // needed, in YYYY-MM-DD format.
-const CLOSED_DATES = ['2026-09-21', '2026-09-27', '2026-10-04'];
+const CLOSED_DATES = ['2026-09-21', '2026-09-27', '2026-10-04', '2026-12-24', '2026-12-25'];
 
 // Dates the office is open, but every appointment slot is already taken (not
 // a closure — just nothing left to book). Callers hear a different message
 // for these than for CLOSED_DATES.
-const FULLY_BOOKED_DATES = ['2026-09-24'];
+const FULLY_BOOKED_DATES = ['2026-09-24', '2026-12-21', '2027-01-10', '2027-01-11', '2027-01-12', '2027-01-13', '2027-01-14'];
 
 // Returns the day of week for a YYYY-MM-DD date string (0=Sunday, 6=Saturday).
 // Parsed as UTC since there's no time component — avoids any local-timezone
@@ -1128,9 +1128,9 @@ async function handleBookAppointment(args) {
     return `We're only open until 4 PM on Sundays, so that time isn't available — would you like an earlier time or a different day?`;
   }
 
-  await pool.query(
+  const inserted = await pool.query(
     `INSERT INTO bookings (date, time, name, phone, email, reason, date_of_birth, home_address, insurance_provider, insurance_member_id, booked_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
     [date, time, name, phone, email || '', reason || '', dateOfBirth || '', homeAddress || '', insuranceProvider || '', insuranceMemberId || '', new Date()]
   );
   // Don't make Rose wait on two sequential third-party email API calls
@@ -1144,8 +1144,18 @@ async function handleBookAppointment(args) {
       `<p>Hi ${name.split(' ')[0]},</p><p>Your appointment at <strong>Fresh Smiles Dental</strong> is confirmed for <strong>${formatDateLabel(date)}</strong> at <strong>${time}</strong>.</p>`
     ).catch(err => console.error('Patient confirmation email failed:', err.message));
   }
-  sendOfficeBookingNotification({ date, time, name, phone, email, reason, dateOfBirth, homeAddress, insuranceProvider, insuranceMemberId }, 'phone — Rose')
+  const notifyOffice = () => sendOfficeBookingNotification({ date, time, name, phone, email, reason, dateOfBirth, homeAddress, insuranceProvider, insuranceMemberId }, 'phone — Rose')
     .catch(err => console.error('Office booking notification email failed:', err.message));
+  // With ROSE_TO_DENTRIX=on the booking also goes into the Dentrix book, and
+  // the office email is sent once we know whether that worked.
+  if (roseDentrix.isOn()) {
+    roseDentrix.queue(inserted.rows[0].id).catch(err => {
+      console.error('Rose -> Dentrix queue failed:', err.message);
+      notifyOffice();
+    });
+  } else {
+    notifyOffice();
+  }
   return `You're all set — booked for ${formatDateLabel(date)} at ${time}.`;
 }
 
@@ -1215,6 +1225,7 @@ async function handleCancelAppointment(args) {
   }
   const booking = result.rows[0];
   await pool.query('UPDATE bookings SET cancelled = TRUE WHERE id = $1', [booking.id]);
+  roseDentrix.notifyCancelled(booking).catch(err => console.error('Cancellation notice failed:', err.message));
   return `Done — the appointment on ${formatDateLabel(booking.date)} at ${booking.time} has been cancelled.`;
 }
 
@@ -1298,10 +1309,15 @@ app.post('/api/vapi/cancel-appointment', async (req, res) => {
 // Post-visit review texts (see reviews.js)
 const reviews = require('./reviews')({ app, pool, requireStaffAuth, sendEmail, OFFICE_EMAILS, PUBLIC_SITE_URL, timeSlotToMinutes });
 
+// Sends Rose's phone bookings into the Dentrix appointment book (see rose-dentrix.js)
+const roseDentrix = require('./rose-dentrix')({ pool, app, requireStaffAuth, sendEmail, OFFICE_EMAILS, formatDateLabel, sendOfficeBookingNotification });
+
 const PORT = process.env.PORT || 3000;
 initDB()
+  .then(() => roseDentrix.initDb())
   .then(() => {
     reviews.start();
+    roseDentrix.start();
     app.listen(PORT, () => console.log(`Fresh Smiles backend running on port ${PORT}`));
   })
   .catch(err => {
