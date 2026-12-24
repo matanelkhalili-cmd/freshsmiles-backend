@@ -48,11 +48,14 @@ if (OFFICE_EMAILS.length === 0) {
 // `to` can be a single address or an array of addresses.
 async function sendEmail(to, subject, html) {
   const recipients = Array.isArray(to) ? to.filter(Boolean) : (to ? [to] : []);
-  if (!resend || recipients.length === 0) return;
+  if (!resend || recipients.length === 0) return false;
   try {
-    await resend.emails.send({ from: EMAIL_FROM, to: recipients, subject, html });
+    const result = await resend.emails.send({ from: EMAIL_FROM, to: recipients, subject, html });
+    if (result && result.error) throw new Error(result.error.message || 'rejected');
+    return true;
   } catch (err) {
     console.error('Email send failed:', err.message);
+    return false;
   }
 }
 
@@ -60,14 +63,14 @@ async function sendEmail(to, subject, html) {
 // happened on the website or through Rose on the phone. `source` is just
 // a label so staff can tell at a glance how the booking came in.
 async function sendOfficeBookingNotification(booking, source, opts = {}) {
-  if (OFFICE_EMAILS.length === 0) return;
+  if (OFFICE_EMAILS.length === 0) return false;
   const dateLabel = formatDateLabel(booking.date);
   const insuranceProvider = booking.insuranceProvider || booking.insurance_provider || '';
   const insuranceMemberId = booking.insuranceMemberId || booking.insurance_member_id || '';
   const insuranceGroupNumber = booking.insuranceGroupNumber || booking.insurance_group_number || '';
   const insuranceNotes = booking.insuranceNotes || booking.insurance_notes || '';
 
-  await sendEmail(
+  return sendEmail(
     OFFICE_EMAILS,
     `${opts.subjectTag ? '[' + opts.subjectTag + '] ' : ''}New appointment booked — ${booking.name}, ${dateLabel}`,
     `${opts.bannerHtml || ''}<p>A new appointment was just booked${source ? ' (' + source + ')' : ''}:</p>
@@ -1128,11 +1131,24 @@ async function handleBookAppointment(args) {
     return `We're only open until 4 PM on Sundays, so that time isn't available — would you like an earlier time or a different day?`;
   }
 
-  const inserted = await pool.query(
-    `INSERT INTO bookings (date, time, name, phone, email, reason, date_of_birth, home_address, insurance_provider, insurance_member_id, booked_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
-    [date, time, name, phone, email || '', reason || '', dateOfBirth || '', homeAddress || '', insuranceProvider || '', insuranceMemberId || '', new Date()]
-  );
+  let bookingId = null;
+  try {
+    const inserted = await pool.query(
+      `INSERT INTO bookings (date, time, name, phone, email, reason, date_of_birth, home_address, insurance_provider, insurance_member_id, booked_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+      [date, time, name, phone, email || '', reason || '', dateOfBirth || '', homeAddress || '', insuranceProvider || '', insuranceMemberId || '', new Date()]
+    );
+    bookingId = inserted.rows[0].id;
+  } catch (err) {
+    // Database down: the office email becomes the only record, so the caller
+    // is only told "booked" if that email really went out.
+    console.error('Booking could not be saved:', err.message);
+    const emailed = await sendOfficeBookingNotification({ date, time, name, phone, email, reason, dateOfBirth, homeAddress, insuranceProvider, insuranceMemberId }, 'phone — Rose', {
+      subjectTag: 'ADD BY HAND',
+      bannerHtml: '<p style="background:#fdecea;padding:12px 14px;border-radius:6px"><strong>The office database is down, so this email is the only record of this appointment.</strong> Please add it to Dentrix by hand.</p>'
+    });
+    if (!emailed) return "I'm sorry, our booking system isn't working right now, so I can't book that appointment. Please call back a little later.";
+  }
   // Don't make Rose wait on two sequential third-party email API calls
   // before she can confirm the booking out loud — that's real, noticeable
   // dead air on a live call. Fire both emails in the background instead;
@@ -1148,8 +1164,10 @@ async function handleBookAppointment(args) {
     .catch(err => console.error('Office booking notification email failed:', err.message));
   // With ROSE_TO_DENTRIX=on the booking also goes into the Dentrix book, and
   // the office email is sent once we know whether that worked.
-  if (roseDentrix.isOn()) {
-    roseDentrix.queue(inserted.rows[0].id).catch(err => {
+  if (bookingId === null) {
+    // already emailed above
+  } else if (roseDentrix.isOn()) {
+    roseDentrix.queue(bookingId).catch(err => {
       console.error('Rose -> Dentrix queue failed:', err.message);
       notifyOffice();
     });
@@ -1160,6 +1178,15 @@ async function handleBookAppointment(args) {
 }
 
 async function handleGetPatientInfo(args) {
+  try {
+    return await lookUpPatient(args);
+  } catch (err) {
+    console.error('Patient lookup failed:', err.message);
+    return "I can't pull up patient records right now. Carry on and take the caller's details as usual.";
+  }
+}
+
+async function lookUpPatient(args) {
   const phone = args.phone;
   if (!phone) return 'I need a phone number to look that up.';
   const bookingRes = await pool.query('SELECT * FROM bookings WHERE phone = $1 AND cancelled = FALSE AND archived = FALSE ORDER BY booked_at DESC LIMIT 1', [phone]);
@@ -1204,6 +1231,20 @@ async function handleSaveInsuranceInfo(args) {
 // else, and keeps the record (marked cancelled) rather than deleting it,
 // so staff can still see it happened.
 async function handleCancelAppointment(args) {
+  try {
+    return await cancelInDatabase(args);
+  } catch (err) {
+    console.error('Cancellation failed:', err.message);
+    const clean = s => String(s || 'not given').replace(/[<>&]/g, '');
+    const emailed = await sendEmail(OFFICE_EMAILS, 'CANCEL BY HAND — a caller asked Rose to cancel',
+      `<p>The office database is down, so Rose could not cancel this herself. Please cancel it by hand.</p><p><strong>Phone:</strong> ${clean(args.phone)}<br><strong>Date:</strong> ${clean(args.date)}</p>`);
+    return emailed
+      ? "I've passed the cancellation to the office, and they'll take care of it."
+      : "I'm sorry, I can't cancel that right now. Please call back a little later.";
+  }
+}
+
+async function cancelInDatabase(args) {
   const { phone, date } = args;
   if (!phone) return "I need a phone number to find the appointment to cancel.";
   let result;
@@ -1313,14 +1354,19 @@ const reviews = require('./reviews')({ app, pool, requireStaffAuth, sendEmail, O
 const roseDentrix = require('./rose-dentrix')({ pool, app, requireStaffAuth, sendEmail, OFFICE_EMAILS, formatDateLabel, sendOfficeBookingNotification });
 
 const PORT = process.env.PORT || 3000;
-initDB()
-  .then(() => roseDentrix.initDb())
-  .then(() => {
+app.listen(PORT, () => console.log(`Fresh Smiles backend running on port ${PORT}`));
+
+// The website and Rose stay up even when the database is down; this keeps
+// trying until it is back, then starts the background jobs.
+async function connectDatabase() {
+  try {
+    await initDB();
+    await roseDentrix.initDb();
     reviews.start();
     roseDentrix.start();
-    app.listen(PORT, () => console.log(`Fresh Smiles backend running on port ${PORT}`));
-  })
-  .catch(err => {
-    console.error('Failed to initialize database:', err.message);
-    process.exit(1);
-  });
+  } catch (err) {
+    console.error('Database is not available, trying again in 10 minutes:', err.message);
+    setTimeout(connectDatabase, 10 * 60 * 1000);
+  }
+}
+connectDatabase();
