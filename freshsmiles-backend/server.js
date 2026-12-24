@@ -1103,6 +1103,11 @@ async function handleCheckAvailability(args) {
     available = available.filter(t => timeSlotToMinutes(t) < timeSlotToMinutes('4:00 PM'));
   }
 
+  // Fridays end at 3 PM.
+  if (getDayOfWeek(date) === 5) {
+    available = available.filter(t => timeSlotToMinutes(t) < timeSlotToMinutes('3:00 PM'));
+  }
+
   // If checking today, don't offer times that have already passed.
   const now = getNowInOfficeTimezone();
   if (date === now.dateStr) {
@@ -1129,6 +1134,10 @@ async function handleBookAppointment(args) {
   }
   if (getDayOfWeek(date) === 0 && timeSlotToMinutes(time) >= timeSlotToMinutes('4:00 PM')) {
     return `We're only open until 4 PM on Sundays, so that time isn't available — would you like an earlier time or a different day?`;
+  }
+
+  if (getDayOfWeek(date) === 5 && timeSlotToMinutes(time) >= timeSlotToMinutes('3:00 PM')) {
+    return `Our last appointments on Fridays are before 3 PM, so that time isn't available — would you like an earlier time or a different day?`;
   }
 
   let bookingId = null;
