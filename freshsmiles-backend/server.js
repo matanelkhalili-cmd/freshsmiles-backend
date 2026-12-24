@@ -255,7 +255,7 @@ const STAFF_USERNAME = process.env.STAFF_USERNAME || 'staff';
 const STAFF_PASSWORD = process.env.STAFF_PASSWORD;
 
 const crypto = require('crypto');
-const { splitName, parseDob } = require('./rose-dentrix');
+const { splitName, parseDob, to24h } = require('./rose-dentrix');
 // Staff sign-in cookie (lets staff log in with a normal form instead of the
 // browser's Basic-auth popup). Stateless: an HMAC of the staff password, so
 // changing STAFF_PASSWORD signs everyone out.
@@ -1082,6 +1082,35 @@ function timeSlotToMinutes(slot) {
   return hour * 60 + minute;
 }
 
+// Narrows a list of times to the ones with an open column in Dentrix. 5:00 PM is
+// after online booking ends, so it can't be checked; the office adds those by
+// hand. If Dentrix can't be checked right now, the list is returned as is.
+async function keepOpenTimes(date, times, reason) {
+  if (!roseDentrix.isOn()) return times;
+  const open = await roseDentrix.openSlots(date, reason);
+  if (!open) return times;
+  return times.filter(t => t === '5:00 PM' || open[to24h(t)] > 0);
+}
+
+// The hourly times Rose can offer that day, before looking at Dentrix.
+function officeTimes(date) {
+  const day = getDayOfWeek(date);
+  const now = getNowInOfficeTimezone();
+  return VOICE_TIME_SLOTS.filter(t => {
+    const m = timeSlotToMinutes(t);
+    if (day === 0 && m >= timeSlotToMinutes('4:00 PM')) return false; // Sundays end at 4 PM
+    if (day === 5 && m >= timeSlotToMinutes('3:00 PM')) return false; // Fridays end at 3 PM
+    return date !== now.dateStr || m > now.minutesSinceMidnight;
+  });
+}
+
+// "2:00 PM", or "1:00 PM or 3:00 PM" when both are equally close.
+function closestTimes(time, times) {
+  const gap = t => Math.abs(timeSlotToMinutes(t) - timeSlotToMinutes(time));
+  const best = Math.min(...times.map(gap));
+  return times.filter(t => gap(t) === best).join(' or ');
+}
+
 async function handleCheckAvailability(args) {
   const date = args.date;
 
@@ -1092,30 +1121,11 @@ async function handleCheckAvailability(args) {
     return `${closedReason} Would you like me to check a different day?`;
   }
 
-  // No filtering by existing bookings — the office can see multiple patients
-  // in the same slot, so every slot is offered regardless of what's already
-  // booked.
-  let available = VOICE_TIME_SLOTS;
-
-  // Sunday hours are shorter (10 AM–4 PM) than the weekday range these slots
-  // were built for — drop anything at or after 4 PM on Sundays specifically.
-  if (getDayOfWeek(date) === 0) {
-    available = available.filter(t => timeSlotToMinutes(t) < timeSlotToMinutes('4:00 PM'));
-  }
-
-  // Fridays end at 3 PM.
-  if (getDayOfWeek(date) === 5) {
-    available = available.filter(t => timeSlotToMinutes(t) < timeSlotToMinutes('3:00 PM'));
-  }
-
-  // If checking today, don't offer times that have already passed.
-  const now = getNowInOfficeTimezone();
-  if (date === now.dateStr) {
-    available = available.filter(t => timeSlotToMinutes(t) > now.minutesSinceMidnight);
-  }
-
-  if (available.length === 0) return `There are no more time slots today. Would you like me to check another day?`;
-  return `On ${date}, these times are available: ${available.join(', ')}.`;
+  const possible = officeTimes(date);
+  if (possible.length === 0) return `There are no more time slots today. Would you like me to check another day?`;
+  const available = await keepOpenTimes(date, possible);
+  if (available.length === 0) return `Every time on ${formatDateLabel(date)} is taken. Would you like me to check a different day?`;
+  return `On ${date}, these times are available: ${available.join(', ')}. Any other time is not available. If the caller wants one that isn't listed, say that time is not available and ask if they want the closest time from this list.`;
 }
 
 async function handleBookAppointment(args) {
@@ -1141,6 +1151,17 @@ async function handleBookAppointment(args) {
 
   if (getDayOfWeek(date) === 5 && timeSlotToMinutes(time) >= timeSlotToMinutes('3:00 PM')) {
     return `Our last appointments on Fridays are before 3 PM, so that time isn't available — would you like an earlier time or a different day?`;
+  }
+
+  // All three columns full at that time: offer the closest open one instead.
+  // (A time written some other way can't be compared, so it goes through as before.)
+  if (to24h(time) && to24h(time) !== '17:00:00') {
+    const open = await keepOpenTimes(date, [...new Set([time, ...officeTimes(date)])], reason);
+    if (!open.includes(time)) {
+      return open.length
+        ? `Not booked: ${time} on ${formatDateLabel(date)} is not available. The closest available time is ${closestTimes(time, open)}. Tell the caller and ask if they want that instead.`
+        : `Not booked: every time on ${formatDateLabel(date)} is taken. Tell the caller and ask if they want a different day.`;
+    }
   }
 
   let bookingId = null;
