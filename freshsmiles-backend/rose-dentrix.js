@@ -17,16 +17,17 @@ const path = require('path');
 const ENDPOINT = 'https://schedule.jarvisanalytics.com/graphql';
 const OTHER_REASON = 'Other';
 
-// Online-booking slots in Dentrix (Settings > Schedule Template), one per chair
-// and weekday, listed in the order to fill them: OP-1 first, then OP-2, ...
-// Index 0 = Sunday ... 5 = Friday.
+// Online-booking slots in Dentrix (Settings > Schedule Template), one per column
+// and weekday, listed in the order to fill them. Only these three columns take
+// phone and website bookings. Index 0 = Sunday ... 5 = Friday.
+const COLUMNS = ['WEB APPTS', 'META ADS APPTS', 'OP-1'];
 const CHAIRS = [
-  ['64000000081880', '64000000081874', '64000000081869', '64000000081863', '64000000081857', '64000000048943', '64000000081851', '64000000081845', '64000000081839'], // Sunday
-  ['64000000081881', '64000000081875', '64000000077145', '64000000081864', '64000000081858', '64000000048942', '64000000081852', '64000000081846', '64000000081840'], // Monday
-  ['64000000081882', '64000000081876', '64000000081870', '64000000081865', '64000000081859', '64000000048944', '64000000081853', '64000000081847', '64000000081841'], // Tuesday
-  ['64000000081883', '64000000081877', '64000000081871', '64000000081866', '64000000081860', '64000000048945', '64000000081854', '64000000081848', '64000000081842'], // Wednesday
-  ['64000000081884', '64000000081878', '64000000081872', '64000000081867', '64000000081861', '64000000048946', '64000000081855', '64000000081849', '64000000081843'], // Thursday
-  ['64000000081885', '64000000081879', '64000000081873', '64000000081868', '64000000081862', '64000000048947', '64000000081856', '64000000081850', '64000000081844'] // Friday
+  ['64000000081905', '64000000081899', '64000000081880'], // Sunday
+  ['64000000081906', '64000000081900', '64000000081881'], // Monday
+  ['64000000081907', '64000000081901', '64000000081882'], // Tuesday
+  ['64000000081909', '64000000081902', '64000000081883'], // Wednesday
+  ['64000000081910', '64000000081903', '64000000081884'], // Thursday
+  ['64000000081911', '64000000081904', '64000000081885'] // Friday
 ];
 
 const Q_SERVICES = `query ($input: GetScheduleDetailsInput) { getScheduleDetails(input: $input) { services { id name duration } } }`;
@@ -153,12 +154,12 @@ module.exports = function createRoseDentrix(deps) {
     return cfg;
   }
 
-  async function gql(cfg, query, variables) {
+  async function gql(cfg, query, variables, timeoutMs = 45000) {
     const res = await fetchImpl(ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: `Bearer ${cfg.token}` },
       body: JSON.stringify({ query, variables }),
-      signal: AbortSignal.timeout(45000)
+      signal: AbortSignal.timeout(timeoutMs)
     });
     const text = await res.text();
     let json;
@@ -246,20 +247,19 @@ module.exports = function createRoseDentrix(deps) {
       for_someone_else: 'no', insurance: []
     };
 
-    // OP-1 first, then the next chair, until one is open. The last look, with
-    // no chair named, covers slots added in Dentrix after this list was made.
+    // First column first, then the next, until one is open.
     const weekday = new Date(b.date + 'T00:00:00Z').getUTCDay();
     let lost = false;
-    for (const [i, templateId] of [...(CHAIRS[weekday] || []), null].entries()) {
+    for (const [i, templateId] of (CHAIRS[weekday] || []).entries()) {
       const open = await lookIn(templateId);
       if (!open) continue;
       const res = await book({ ...input, operatory_id: open.slot.operatory_id, provider_id: open.provider_id, hash: open.slot.hash });
       if (res === 'taken') { lost = true; continue; }
-      return `Booked in Dentrix as "${service.name}"${templateId ? ` in OP-${i + 1}` : ''}.`;
+      return `Booked in Dentrix as "${service.name}" in ${COLUMNS[i]}.`;
     }
     throw new NotSent(lost
-      ? 'Someone else took that slot first, and no other chair was open.'
-      : `${b.time} is not an open online slot in Dentrix that day (every chair is taken, or it is outside the online hours).`);
+      ? 'Someone else took that slot first, and no other column was open.'
+      : `${b.time} is not an open online slot in Dentrix that day (all three columns are taken, or it is outside the online hours).`);
 
     // Sends the booking once. 'taken' means nothing was booked, so the next
     // chair can safely be tried; every other problem stops here.
@@ -286,6 +286,49 @@ module.exports = function createRoseDentrix(deps) {
       }
     }
     throw new Unsure('Dentrix had not confirmed it after two minutes.');
+    }
+  }
+
+  // While the caller is on the line: how many of the three columns are open at
+  // each start time that day, e.g. { '13:00:00': 2 }. Bookings still on their
+  // way into Dentrix count as taken. Returns null when it can't be checked
+  // quickly, so a slow service never blocks a call.
+  async function openSlots(date, reason) {
+    try {
+      const cfg = loadConfig();
+      const base = { company_id: cfg.companyId, location_id: cfg.locationId };
+      const deadline = Date.now() + 12000;
+      const ask = (q, v) => gql(cfg, q, v, Math.max(1, deadline - Date.now()));
+      const details = await ask(Q_SERVICES, { input: base });
+      const service = pickService(reason, (details.getScheduleDetails && details.getScheduleDetails.services) || []);
+      if (!service) return null;
+      const provs = await ask(Q_PROVIDERS, { input: { ...base, service_id: service.id } });
+      const providers = (provs.getProviders || []).map(p => p.provider_id);
+      const columns = CHAIRS[new Date(date + 'T00:00:00Z').getUTCDay()] || [];
+      if (!providers.length || !columns.length) return null;
+      const perColumn = await Promise.all(columns.map(async templateId => {
+        const lists = await Promise.all(providers.map(provider_id => ask(Q_TIMES, {
+          input: {
+            ...base, service_id: service.id, provider_id, useDatePicker: false, byWeekly: true, isMobile: true,
+            date, patient_type: 'existing', schedule_template_ids: [templateId]
+          }
+        })));
+        return new Set(lists.flatMap(found => {
+          const chunk = found.getAvailabilityChunk;
+          const day = ((chunk && chunk.data) || []).find(x => x.date === date);
+          return ((day && day.times) || []).map(t => t.start);
+        }));
+      }));
+      const open = {};
+      for (const starts of perColumn) for (const t of starts) open[t] = (open[t] || 0) + 1;
+      const { rows } = await pool.query(
+        `SELECT time FROM bookings WHERE date = $1 AND cancelled = FALSE AND archived = FALSE
+         AND dentrix_status IN ('queued', 'sending') AND dentrix_at > now() - interval '10 minutes'`, [date]);
+      for (const row of rows) { const t = to24h(row.time); if (open[t]) open[t]--; }
+      return open;
+    } catch (err) {
+      console.error('Live opening check failed:', err.message);
+      return null;
     }
   }
 
@@ -370,7 +413,7 @@ module.exports = function createRoseDentrix(deps) {
     }
   });
 
-  return { isOn, queue, sendBooking, initDb, recover, start, notifyCancelled };
+  return { isOn, openSlots, queue, sendBooking, initDb, recover, start, notifyCancelled };
 };
 
 Object.assign(module.exports, { to24h, parseDob, splitName, formatPhone, parseAddress, pickService });
