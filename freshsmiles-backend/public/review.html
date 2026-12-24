@@ -19,6 +19,8 @@
   .star:hover { transform: scale(1.12); }
   textarea { width: 100%; min-height: 90px; border: 1.5px solid #DCE4DF; border-radius: 10px; padding: 11px; font: inherit; resize: vertical; margin-bottom: 12px; }
   button.go { background: #D9A441; color: #3A2A08; border: none; border-radius: 10px; font: 600 15px 'Inter', sans-serif; padding: 12px 22px; cursor: pointer; }
+  button.go:disabled { opacity: .45; cursor: default; }
+  button.change { background: none; border: none; padding: 6px; font: inherit; color: #167567; text-decoration: underline; cursor: pointer; }
   .hidden { display: none; }
 </style>
 </head>
@@ -28,13 +30,15 @@
 
   <div id="ask">
     <h1 id="hello">How was your visit?</h1>
-    <p>Tap a star to rate your appointment at Fresh Smiles Dental.</p>
+    <p>Tap a star to rate your appointment at Fresh Smiles Dental, then press Submit.</p>
     <div class="stars" id="stars"></div>
+    <button class="go" id="submit" style="margin-top:16px;" disabled>Submit</button>
   </div>
 
   <div id="high" class="hidden">
     <h1>Thank you!</h1>
     <p id="highMsg">We're so glad you had a great visit. Taking you to Google so you can share it…</p>
+    <p style="margin:18px 0 0;font-size:13px;"><button type="button" class="change">Change my rating</button></p>
   </div>
 
   <div id="low" class="hidden">
@@ -43,11 +47,13 @@
     <textarea id="comment" placeholder="Optional: what could we have done better?"></textarea>
     <button class="go" id="send">Send</button>
     <p id="pubWrap" class="hidden" style="margin:20px 0 0;font-size:13px;">You can also <a id="pubLink" href="#" style="color:#167567;">share your experience publicly on Google</a>.</p>
+    <p style="margin:18px 0 0;font-size:13px;"><button type="button" class="change">Change my rating</button></p>
   </div>
 
   <div id="done" class="hidden">
     <h1>Thank you.</h1>
     <p>Your feedback has been shared with the team.</p>
+    <p style="margin:18px 0 0;font-size:13px;"><button type="button" class="change">Change my rating</button></p>
   </div>
 
   <div id="bad" class="hidden">
@@ -64,16 +70,23 @@
   if (!token) return show('bad');
 
   var stars = $('stars');
+  var picked = 0, busy = false, leaving = null;
   for (var i = 1; i <= 5; i++) {
     (function (n) {
       var b = document.createElement('button');
       b.className = 'star'; b.textContent = '★'; b.setAttribute('aria-label', n + ' stars');
       b.onmouseenter = function () { paint(n); };
-      b.onclick = function () { submit(n); };
+      b.onclick = function () { pick(n); };
       stars.appendChild(b);
     })(i);
   }
-  stars.onmouseleave = function () { paint(0); };
+  stars.onmouseleave = function () { paint(picked); };
+  // Tapping only selects; nothing is sent until Submit.
+  function pick(n) { picked = n; paint(n); $('submit').disabled = false; }
+  $('submit').onclick = function () { if (picked && !busy) submit(picked); };
+  Array.prototype.forEach.call(document.querySelectorAll('.change'), function (b) {
+    b.onclick = function () { clearTimeout(leaving); show('ask'); if (picked) pick(picked); };
+  });
   function paint(n) { Array.prototype.forEach.call(stars.children, function (s, idx) { s.classList.toggle('on', idx < n); }); }
 
   fetch('/api/review/' + token).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
@@ -81,20 +94,22 @@
       if (!x.ok) return show('bad');
       if (x.j.googleUrl) { $('pubLink').href = x.j.googleUrl; $('pubWrap').classList.remove('hidden'); }
       $('hello').textContent = 'Hi ' + x.j.firstName + ', how was your visit?';
-      if (x.j.rating) { show(x.j.rating >= 4 ? 'high' : 'done'); if (x.j.rating >= 4) $('highMsg').textContent = 'Thanks again for your feedback!'; }
+      if (x.j.rating) { picked = x.j.rating; show(x.j.rating >= 4 ? 'high' : 'done'); if (x.j.rating >= 4) $('highMsg').textContent = 'Thanks again for your feedback!'; }
     }).catch(function () { show('bad'); });
 
   function submit(n) {
+    busy = true;
     fetch('/api/review/' + token, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rating: n }) })
       .then(function (r) { return r.json(); })
       .then(function (j) {
+        busy = false;
         if (!j.ok) return show('bad');
         if (j.high) {
           show('high');
-          if (j.redirect) setTimeout(function () { location.href = j.redirect; }, 1200);
+          if (j.redirect) { $('highMsg').textContent = "We're so glad you had a great visit. Taking you to Google so you can share it…"; leaving = setTimeout(function () { location.href = j.redirect; }, 3000); }
           else $('highMsg').textContent = "We're so glad you had a great visit. Thank you!";
         } else show('low');
-      }).catch(function () { show('bad'); });
+      }).catch(function () { busy = false; show('bad'); });
   }
 
   $('send').onclick = function () {
