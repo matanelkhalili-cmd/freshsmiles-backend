@@ -238,7 +238,9 @@ module.exports = function createRoseDentrix(deps) {
       first_name: name.first, last_name: name.last, birth_date: dob,
       gender: 'O', // not asked on the phone; staff can fill it in
       mobile_phone: phone,
-      ...(b.email ? { email: b.email } : {}),
+      // The booking service insists on an email. NO_EMAIL_ADDRESS (Render >
+      // Environment) is used when the caller has none; unset, staff add it by hand.
+      ...(b.email || process.env.NO_EMAIL_ADDRESS ? { email: b.email || process.env.NO_EMAIL_ADDRESS } : {}),
       ...parseAddress(b.home_address),
       appointment_notes: notes, appointment_source: 'Rose - phone',
       for_someone_else: 'no', insurance: []
