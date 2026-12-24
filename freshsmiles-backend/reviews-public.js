@@ -19,7 +19,7 @@ module.exports = function ({ app, pool, notifyLow, GOOGLE_REVIEW_URL, crypto }) 
         `INSERT INTO review_requests (token, name, phone, rating, rated_at, sent_at) VALUES ($1, 'Website visitor', '(website)', $2, NOW(), NOW()) RETURNING *`,
         [token, rating]
       );
-      if (rating >= 4) return res.json({ ok: true, high: true, redirect: GOOGLE_REVIEW_URL || null });
+      if (rating >= 4) return res.json({ ok: true, high: true, redirect: GOOGLE_REVIEW_URL || null, token });
       await notifyLow(ins.rows[0], rating, '');
       res.json({ ok: true, high: false, token });
     } catch (err) {
