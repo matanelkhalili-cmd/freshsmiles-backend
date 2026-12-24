@@ -288,6 +288,7 @@ module.exports = function createRoseDentrix(deps) {
   async function queue(id) {
     await pool.query("UPDATE bookings SET dentrix_status = 'queued', dentrix_at = now() WHERE id = $1", [id]);
     sendBooking(id).catch(err => console.error('Rose -> Dentrix failed:', err.message));
+    checkLater();
   }
 
   // If the server restarted mid-booking, tell the office rather than lose it.
@@ -299,11 +300,12 @@ module.exports = function createRoseDentrix(deps) {
       await finish(row, row.dentrix_status === 'queued' ? 'manual' : 'unsure', 'The server restarted while this was being sent.');
     }
   }
-  function start() {
-    const run = () => recover().catch(err => console.error('Rose -> Dentrix recovery failed:', err.message));
-    run();
-    setInterval(run, 5 * 60 * 1000).unref();
+  // Only after a restart or a booking, never on a loop: constant checks keep
+  // the database awake and use up its plan.
+  function checkLater() {
+    setTimeout(() => recover().catch(err => console.error('Rose -> Dentrix recovery failed:', err.message)), 7 * 60 * 1000).unref();
   }
+  function start() { checkLater(); }
 
   // Dentrix can't be changed from here, so a phone cancellation has to reach staff.
   async function notifyCancelled(row) {
