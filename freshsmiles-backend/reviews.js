@@ -176,10 +176,11 @@ module.exports = function ({ app, pool, requireStaffAuth, sendEmail, OFFICE_EMAI
       if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
         return res.status(400).json({ error: 'Rating must be 1 to 5.' });
       }
-      if (row.rating) { // already rated — don't let a link be reused to change/duplicate
+      if (row.rating === rating) { // same rating sent twice — nothing new to record or email
         return res.json({ ok: true, high: row.rating >= 4, redirect: row.rating >= 4 ? GOOGLE_REVIEW_URL || null : null });
       }
-      await pool.query(`UPDATE review_requests SET rating = $1, comment = $2, rated_at = NOW() WHERE id = $3`, [rating, comment || null, row.id]);
+      // Patients can correct a mis-tap; an earlier comment is kept.
+      await pool.query(`UPDATE review_requests SET rating = $1, comment = COALESCE($2, comment), rated_at = NOW() WHERE id = $3`, [rating, comment || null, row.id]);
       if (rating >= 4) return res.json({ ok: true, high: true, redirect: GOOGLE_REVIEW_URL || null });
       await notifyLow(row, rating, comment);
       res.json({ ok: true, high: false });
